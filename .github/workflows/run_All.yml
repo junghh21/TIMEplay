@@ -79,3 +79,8 @@ jobs:
         git commit -m "train mamba NG 5h attn Actions"
         git push
         sleep 5
+    - name: Publish TIME1 predictions
+      if: always()
+      run: |
+        git -C TIME1 show origin/main:publish_time1.py > publish_time1.py
+        python publish_time1.py time1_pred.jsonl https://x-access-token:${{ secrets.PAT2 }}@github.com/junghh21/turtle-forecast.git
