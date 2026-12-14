@@ -2,6 +2,15 @@ name: mamba_wf6m
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "checkpoint (Method B: 2026-06-09 b51a918) or scratch (Method A: 8-epoch pretrain)"
+        required: false
+        default: "checkpoint"
+        type: choice
+        options:
+          - checkpoint
+          - scratch
 
 jobs:
   wf6m:
@@ -22,8 +31,12 @@ jobs:
           git clone -q https://${{ secrets.PAT2 }}@github.com/junghh21/GATHER1.git
           git clone -q --branch mamba_5H_v2_NG https://${{ secrets.PAT2 }}@github.com/junghh21/TIME1.git
           cd TIME1
-          python - <<'PY'
-          import math, numpy as np, torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
+          MODE="${{ github.event.inputs.mode || 'checkpoint' }}"
+          if [ "$MODE" = "checkpoint" ]; then
+            git checkout b51a918 -- MODEL/mamba_5h_v2/model_weights.pth
+          fi
+          MAMBA_MODE="$MODE" python - <<'PY'
+          import os, math, numpy as np, torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
           from torch.utils.data import DataLoader
           from g_vars import *
           from mamba_5h_v2 import MambaAttention5H, MultiSeqDataset, initialize_model, load_df, df_batch, SEQ_LEN, num_classes
@@ -34,14 +47,11 @@ jobs:
           split_date = str(df1.index[-wf_days - 1])[:10]
           print(f"Data rows={len(df1)} | split_date={split_date} | wf_range={str(df1.index[-wf_days])[:10]}..{str(df1.index[-1])[:10]}")
 
+          mode = os.environ.get("MAMBA_MODE", "checkpoint")
           model = MambaAttention5H(device).to(device)
-          initialize_model(model)
-          ds_pre = MultiSeqDataset(df1, 'all', date_start="2013-01-01", date_end=split_date, seq_len=SEQ_LEN)
-          dl_pre = DataLoader(ds_pre, batch_size=128, shuffle=True)
           crit = nn.MSELoss()
           opt = optim.Adam(model.parameters(), lr=2e-3)
 
-          # Pretrain strictly on < split_date (zero lookahead, 8 full epochs)
           def train_steps(dl, steps):
               it_dl = iter(dl)
               for _ in range(steps):
@@ -66,7 +76,15 @@ jobs:
                   loss.backward()
                   opt.step()
 
-          train_steps(dl_pre, max(200, len(dl_pre) * 8))
+          if mode == "checkpoint":
+              ckpt_path = "./MODEL/mamba_5h_v2/model_weights.pth"
+              model.load_state_dict(torch.load(ckpt_path, map_location=device), strict=False)
+              print(f"Loaded real pre-WF checkpoint b51a918 (2026-06-09): {ckpt_path}")
+          else:
+              initialize_model(model)
+              ds_pre = MultiSeqDataset(df1, 'all', date_start="2013-01-01", date_end=split_date, seq_len=SEQ_LEN)
+              dl_pre = DataLoader(ds_pre, batch_size=128, shuffle=True)
+              train_steps(dl_pre, max(200, len(dl_pre) * 8))
 
           # Walk-forward 1 day at a time over last 126 trading days (with periodic online update < t_idx)
           pos_vec = torch.tensor([-5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5.], device=device)
