@@ -30,7 +30,7 @@ jobs:
           from mamba_moe_v2 import MambaMoE, MOEDataset, pred_df, df_pred
 
           device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-          df1 = pred_df(start_date="2022-01-01")
+          df1 = pred_df()
           wf_days = 126
           SEQ_LEN = max(seq_lens)
           print(f"Data rows={len(df1)} | target=QQQ | wf_range={str(df1.index[-wf_days])[:10]}..{str(df1.index[-1])[:10]}")
