@@ -1,0 +1,117 @@
+name: mamba_moe_v2_wf6m
+
+on:
+  workflow_dispatch:
+
+jobs:
+  wf6m:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/junghh21/venv_time:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.PAT3 }}
+    timeout-minutes: 30
+    environment: env
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONLEGACYWINDOWSSTDIO: utf-8
+    steps:
+      - name: Clone GATHER1 & TIME1 (mamba_moe_v2_mixsel1_excl) and run 126-day walk-forward
+        run: |
+          git clone -q https://${{ secrets.PAT2 }}@github.com/junghh21/GATHER1.git
+          git clone -q --branch mamba_moe_v2_mixsel1_excl https://${{ secrets.PAT2 }}@github.com/junghh21/TIME1.git
+          cd TIME1
+          git checkout c734de9 -- MODEL/mamba_moe_v2/model_gate_excl_weights.pth
+          python - <<'PY'
+          import math, numpy as np, torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
+          from torch.utils.data import DataLoader
+          from g_vars import *
+          from mamba_moe_v2 import MambaMoE, MOEDataset, pred_df, df_pred
+
+          device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+          df1 = pred_df(start_date="2022-01-01")
+          wf_days = 126
+          SEQ_LEN = max(seq_lens)
+          print(f"Data rows={len(df1)} | target=QQQ | wf_range={str(df1.index[-wf_days])[:10]}..{str(df1.index[-1])[:10]}")
+
+          model = MambaMoE(device).to(device)
+          ckpt_path = "./MODEL/mamba_moe_v2/model_gate_excl_weights.pth"
+          model.load_state_dict(torch.load(ckpt_path, map_location=device), strict=False)
+          print(f"Loaded real pre-WF checkpoint c734de9 (2025-12-10): {ckpt_path}")
+
+          crit = nn.MSELoss()
+          opt = optim.Adam(model.parameters(), lr=1e-3)
+          pos_vec = torch.tensor([-5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5.], device=device)
+          rets_actual = df1[('Close_Pct', 'QQQ')].fillna(0.0).values.astype(np.float64)
+
+          def train_steps(dl, steps):
+              it_dl = iter(dl)
+              for _ in range(steps):
+                  try:
+                      x, y, y_pct = next(it_dl)
+                  except StopIteration:
+                      it_dl = iter(dl)
+                      x, y, y_pct = next(it_dl)
+                  model.train()
+                  x = x.to(device)
+                  yt = torch.normal(mean=y_pct.sign() * 1.5, std=torch.full(y_pct.size(), 1.0))
+                  yt = yt.round().clamp(-5, 5).long() + 5
+                  yt = F.one_hot(yt, num_classes=num_classes).squeeze(2).float().to(device)
+                  opt.zero_grad()
+                  _, logits_soft = model(x, mode='mix')
+                  loss = crit(logits_soft, yt)
+                  loss.backward()
+                  opt.step()
+
+          stats = {m: {"hits": 0, "lh": 0, "lt": 0, "sh": 0, "st": 0, "sr": [], "pv": []} for m in ("sel", "mix", "avg")}
+          n_tot = len(df1)
+          for step_i, t_idx in enumerate(range(n_tot - wf_days, n_tot)):
+              if step_i > 0 and step_i % 5 == 0:
+                  ds_on = MOEDataset(df1.iloc[max(0, t_idx - 300):t_idx], date_start="2015-01-01", date_end=str(df1.index[t_idx - 1])[:10], seq_len=SEQ_LEN)
+                  if len(ds_on) >= 16:
+                      train_steps(DataLoader(ds_on, batch_size=64, shuffle=True), 6)
+              df_win = df1.iloc[t_idx - SEQ_LEN : t_idx]
+              x = df_pred(df_win, batch_size=1, seq_len=SEQ_LEN).to(device)
+              act = float(rets_actual[t_idx])
+              model.eval()
+              with torch.no_grad():
+                  p_map = {}
+                  for m in ("sel", "mix"):
+                      l_soft = []
+                      for l in seq_lens:
+                          _, ls = model(x[:, -l:], mode=m)
+                          l_soft.append(ls)
+                      mean_ls = torch.mean(torch.stack(l_soft), dim=0)
+                      p_map[m] = float(torch.sum(mean_ls * pos_vec, dim=2)[0, 0].item())
+                  p_map["avg"] = 0.5 * (p_map["sel"] + p_map["mix"])
+                  for m in ("sel", "mix", "avg"):
+                      p_val = p_map[m]
+                      st = stats[m]
+                      st["pv"].append(p_val)
+                      is_long = p_val >= 0.0
+                      if (is_long and act >= 0.0) or ((not is_long) and act < 0.0):
+                          st["hits"] += 1
+                      if is_long:
+                          st["lt"] += 1
+                          if act >= 0.0: st["lh"] += 1
+                      else:
+                          st["st"] += 1
+                          if act < 0.0: st["sh"] += 1
+                      alloc = max(-1.0, min(1.0, p_val / 5.0))
+                      st["sr"].append(max(-0.95, alloc * act))
+
+          for m in ("sel", "mix", "avg"):
+              st = stats[m]
+              sr = np.array(st["sr"], dtype=np.float64)
+              log_eq = np.cumsum(np.log1p(sr))
+              pk = np.maximum.accumulate(np.insert(log_eq, 0, 0.0))[1:]
+              sharpe = float(np.mean(sr) / (np.std(sr) + 1e-12) * math.sqrt(252.0))
+              ret_pct = float((np.exp(log_eq[-1]) - 1.0) * 100.0)
+              mdd_pct = float((1.0 - np.exp(np.min(log_eq - pk))) * 100.0)
+              pv = st["pv"]
+              print(f"MAMBA_MOE_V2_WF6M({m}): target=QQQ days={wf_days} hits={st['hits']}/{wf_days} ({st['hits']/wf_days*100:.2f}%) long={st['lh']}/{st['lt']} short={st['sh']}/{st['st']} ret={ret_pct:.2f}% sharpe={sharpe:.4f} mdd={mdd_pct:.2f}% pval=[{min(pv):.2f},{np.median(pv):.2f},{max(pv):.2f}]")
+          PY
+      - name: Stop containers
+        if: always()
+        run: echo "done"
