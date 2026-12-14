@@ -93,7 +93,7 @@ jobs:
           rets_actual = close_s.pct_change().fillna(0.0).values
 
           hits, long_h, long_t, short_h, short_t = 0, 0, 0, 0, 0
-          strat_rets, p_vals = [], []
+          strat_rets, p_vals, acts_list = [], [], []
           n_tot = len(df1)
           for step_i, t_idx in enumerate(range(n_tot - wf_days, n_tot)):
               if step_i > 0 and step_i % 5 == 0:
@@ -109,6 +109,7 @@ jobs:
                   p_val = float(torch.sum(ls * pos_vec, dim=3)[0, 0, 0].item())
               p_vals.append(p_val)
               act = float(rets_actual[t_idx])
+              acts_list.append(act)
               is_long = p_val >= 0.0
               if (is_long and act >= 0.0) or ((not is_long) and act < 0.0):
                   hits += 1
@@ -121,11 +122,42 @@ jobs:
               alloc = max(-1.0, min(1.0, p_val / 5.0))
               strat_rets.append(max(-0.95, alloc * act))
 
-          sr = np.array(strat_rets, dtype=np.float64)
-          log_eq = np.cumsum(np.log1p(sr))
-          pk = np.maximum.accumulate(np.insert(log_eq, 0, 0.0))[1:]
-          sharpe = float(np.mean(sr) / (np.std(sr) + 1e-12) * math.sqrt(252.0))
-          ret_pct = float((np.exp(log_eq[-1]) - 1.0) * 100.0)
-          mdd_pct = float((1.0 - np.exp(np.min(log_eq - pk))) * 100.0)
+          def report_stats(tag, sr_list, pv_list):
+              sr = np.array(sr_list, dtype=np.float64)
+              log_eq = np.cumsum(np.log1p(sr))
+              pk = np.maximum.accumulate(np.insert(log_eq, 0, 0.0))[1:]
+              sharpe = float(np.mean(sr) / (np.std(sr) + 1e-12) * math.sqrt(252.0))
+              ret_pct = float((np.exp(log_eq[-1]) - 1.0) * 100.0)
+              mdd_pct = float((1.0 - np.exp(np.min(log_eq - pk))) * 100.0)
+              return ret_pct, sharpe, mdd_pct
+
+          ret_pct, sharpe, mdd_pct = report_stats("RAW", strat_rets, p_vals)
           print(f"MAMBA_WF6M: days={wf_days} hits={hits}/{wf_days} ({hits/wf_days*100:.2f}%) long={long_h}/{long_t} short={short_h}/{short_t} ret={ret_pct:.2f}% sharpe={sharpe:.4f} mdd={mdd_pct:.2f}% pval=[{min(p_vals):.2f},{np.median(p_vals):.2f},{max(p_vals):.2f}]")
+
+          # Causal 1D Kalman residual filter on top of Mamba 5H v2 predictions
+          for tag, ka, kq, kr in [("KALMAN_85", 0.85, 1e-4, 2e-3), ("KALMAN_90", 0.90, 2e-4, 1e-3)]:
+              z, P = 0.0, kq / max(1e-6, 1.0 - ka * ka)
+              kh, klh, klt, ksh, kst, ksr, kpv = 0, 0, 0, 0, 0, [], []
+              for pv, act in zip(p_vals, acts_list):
+                  zp = ka * z
+                  Pp = ka * ka * P + kq
+                  p_hat = 0.01 * pv + zp
+                  kpv.append(p_hat / 0.01)
+                  is_l = p_hat >= 0.0
+                  if (is_l and act >= 0.0) or ((not is_l) and act < 0.0):
+                      kh += 1
+                  if is_l:
+                      klt += 1
+                      if act >= 0.0: klh += 1
+                  else:
+                      kst += 1
+                      if act < 0.0: ksh += 1
+                  alloc_k = max(-1.0, min(1.0, p_hat / 0.05))
+                  ksr.append(max(-0.95, alloc_k * act))
+                  K = Pp / (Pp + kr)
+                  act_clip = max(-0.20, min(0.20, act))
+                  z = zp + K * (act_clip - p_hat)
+                  P = (1.0 - K) * Pp
+              kret, ksh_r, kmdd = report_stats(tag, ksr, kpv)
+              print(f"MAMBA_WF6M_{tag}: days={wf_days} hits={kh}/{wf_days} ({kh/wf_days*100:.2f}%) long={klh}/{klt} short={ksh}/{kst} ret={kret:.2f}% sharpe={ksh_r:.4f} mdd={kmdd:.2f}% pval=[{min(kpv):.2f},{np.median(kpv):.2f},{max(kpv):.2f}]")
           PY
