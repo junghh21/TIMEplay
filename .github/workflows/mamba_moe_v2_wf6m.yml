@@ -43,7 +43,7 @@ jobs:
           crit = nn.MSELoss()
           opt = optim.Adam(model.parameters(), lr=1e-3)
           pos_vec = torch.tensor([-5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5.], device=device)
-          rets_actual = df1[('Close_Pct', 'QQQ')].fillna(0.0).values.astype(np.float64)
+          rets_actual = (df1[('Close_Pct', 'QQQ')].fillna(0.0).values.astype(np.float64) / 100.0)
 
           def train_steps(dl, steps):
               it_dl = iter(dl)
