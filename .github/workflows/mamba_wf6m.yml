@@ -1,0 +1,100 @@
+name: mamba_wf6m
+
+on:
+  workflow_dispatch:
+
+jobs:
+  wf6m:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/junghh21/venv_time:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.PAT3 }}
+    timeout-minutes: 30
+    environment: env
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONLEGACYWINDOWSSTDIO: utf-8
+    steps:
+      - name: Clone GATHER1 & TIME1 (mamba_5H_v2_NG) and run 126-day walk-forward
+        run: |
+          git clone -q https://${{ secrets.PAT2 }}@github.com/junghh21/GATHER1.git
+          git clone -q --branch mamba_5H_v2_NG https://${{ secrets.PAT2 }}@github.com/junghh21/TIME1.git
+          cd TIME1
+          python - <<'PY'
+          import math, numpy as np, torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
+          from torch.utils.data import DataLoader
+          from g_vars import *
+          from mamba_5h_v2 import MambaAttention5H, MultiSeqDataset, initialize_model, load_df, df_batch, SEQ_LEN, num_classes
+
+          device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+          df1 = load_df(update=True)
+          wf_days = 126
+          split_date = str(df1.index[-wf_days - 1])[:10]
+          print(f"Data rows={len(df1)} | split_date={split_date} | wf_range={str(df1.index[-wf_days])[:10]}..{str(df1.index[-1])[:10]}")
+
+          model = MambaAttention5H(device).to(device)
+          initialize_model(model)
+          ds_pre = MultiSeqDataset(df1, 'all', date_start="2013-01-01", date_end=split_date, seq_len=SEQ_LEN)
+          dl_pre = DataLoader(ds_pre, batch_size=128, shuffle=True)
+          crit = nn.MSELoss()
+          opt = optim.Adam(model.parameters(), lr=2e-3)
+
+          # Pretrain strictly on < split_date (zero lookahead)
+          for it in range(50):
+              model.train()
+              *x, y, y_pct = next(iter(dl_pre))
+              x = [t.to(device) for t in x]
+              y0 = y_pct[:, :, :, 0:1]
+              y2 = y_pct[:, :, :, 2:3]
+              y_off = torch.zeros_like(y0)
+              y_off[(y0 > 0) & (y0 + 0.05 < y2)] = 1
+              y_off[(y0 < 0) & (y2 < y0 - 0.05)] = -1
+              yt = torch.normal(mean=y0.sign() * 1.5 + y_off, std=torch.full(y0.size(), 1.0))
+              yt = yt.round().clamp(-5, 5).long() + 5
+              yt = F.one_hot(yt, num_classes=num_classes).squeeze(3).float().to(device)
+              opt.zero_grad()
+              _, logits_soft = model(x)
+              loss = crit(logits_soft, yt)
+              loss.backward()
+              opt.step()
+
+          # Walk-forward 1 day at a time over last 126 trading days
+          pos_vec = torch.tensor([-5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5.], device=device)
+          boil_col = [c for c in df1.columns if 'BOIL' in str(c).upper() and 'CLOSE' in str(c).upper()]
+          close_s = df1[boil_col[0]] if boil_col else df1.iloc[:, 0]
+          rets_actual = close_s.pct_change().fillna(0.0).values
+
+          hits, long_h, long_t, short_h, short_t = 0, 0, 0, 0, 0
+          strat_rets = []
+          n_tot = len(df1)
+          for t_idx in range(n_tot - wf_days, n_tot):
+              df_win = df1.iloc[t_idx - SEQ_LEN : t_idx]
+              *x, _ = df_batch(df_win, 'all', batch_size=1, seq_len=SEQ_LEN, x_only=True)
+              x = [t.to(device) for t in x]
+              model.eval()
+              with torch.no_grad():
+                  _, ls = model(x)
+                  p_val = float(torch.sum(ls * pos_vec, dim=3)[0, 0, 0].item())
+              act = float(rets_actual[t_idx])
+              is_long = p_val >= 0.0
+              if (is_long and act >= 0.0) or ((not is_long) and act < 0.0):
+                  hits += 1
+              if is_long:
+                  long_t += 1
+                  if act >= 0.0: long_h += 1
+              else:
+                  short_t += 1
+                  if act < 0.0: short_h += 1
+              alloc = max(-1.0, min(1.0, p_val / 5.0))
+              strat_rets.append(max(-0.95, alloc * act))
+
+          sr = np.array(strat_rets, dtype=np.float64)
+          log_eq = np.cumsum(np.log1p(sr))
+          pk = np.maximum.accumulate(np.insert(log_eq, 0, 0.0))[1:]
+          sharpe = float(np.mean(sr) / (np.std(sr) + 1e-12) * math.sqrt(252.0))
+          ret_pct = float((np.exp(log_eq[-1]) - 1.0) * 100.0)
+          mdd_pct = float((1.0 - np.exp(np.min(log_eq - pk))) * 100.0)
+          print(f"MAMBA_WF6M: days={wf_days} hits={hits}/{wf_days} ({hits/wf_days*100:.2f}%) long={long_h}/{long_t} short={short_h}/{short_t} ret={ret_pct:.2f}% sharpe={sharpe:.4f} mdd={mdd_pct:.2f}%")
+          PY
